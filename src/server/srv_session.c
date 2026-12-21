@@ -281,8 +281,10 @@ static status_t srv_sess_exec_watch(session_t *session)
         return srv_send_rsp(session, cm_get_error_code());
     } else {
         if (watch_key.str != NULL) {
-            sess_watch_record_t *watch_record = (sess_watch_record_t *) exc_alloc(sizeof(sess_watch_record_t));
+            sess_watch_record_t *watch_record = (sess_watch_record_t *)exc_alloc_kind(sizeof(sess_watch_record_t),
+                EXC_MEM_KIND_SESSION);
             if (watch_record == NULL) {
+                LOG_DEBUG_ERR("[SRV] srv_sess_exec_watch alloc watch_record failed, sid=%u", req.session_id);
                 util_convert_exc_errno();
                 return CM_ERROR;
             }
@@ -344,7 +346,7 @@ static status_t srv_sess_exec_unwatch(session_t *session)
     status_t ret = exc_unwatch(session->stg_handle, &key, &option);
     if (ret == CM_SUCCESS) {
         srv_delete_record(&session->watch_head, to_deleted);
-        exc_free(to_deleted);
+        exc_free_kind(to_deleted, EXC_MEM_KIND_SESSION);
         return srv_send_rsp(session, CM_SUCCESS);
     } else {
         util_convert_exc_errno();
@@ -480,7 +482,7 @@ static void srv_unwatch_by_sess_id(session_t *session)
             LOG_RUN_ERR("[SESS]unwatch key %.*s failed", cur->key.len, cur->key.str);
         }
         next = cur->next;
-        exc_free(cur);
+        exc_free_kind(cur, EXC_MEM_KIND_SESSION);
         cur = next;
     }
     session->watch_head = NULL;
@@ -967,7 +969,7 @@ static void srv_sess_apply_entry(thread_t *thread)
             LOG_DEBUG_ERR("[SESS APPLY] srv sess apply node failed, index %llu nodeid:%u sid:%u cmd:%u cmd_result:%u",
                 obj->index, obj->nodeid, obj->sid, obj->cmd, obj->cmd_result);
         }
-        exc_free(obj);
+        exc_free_kind(obj, EXC_MEM_KIND_SESSION);
     }
     LOG_RUN_INF("srv sess apply proc thread closed, tid:%lu, close:%u", thread->id, thread->closed);
 
@@ -1057,7 +1059,8 @@ status_t srv_sess_consensus_proc(const exc_consense_obj_t* obj)
 
     uint32 apply_inst_idx = sid % sess_apply_mgr->apply_inst_num;
     sess_apply_inst_t *apply_inst = sess_apply_mgr->appy_inst[apply_inst_idx];
-    sess_consense_obj_t *sess_obj = (sess_consense_obj_t *)exc_alloc(sizeof(sess_consense_obj_t));
+    sess_consense_obj_t *sess_obj = (sess_consense_obj_t *)exc_alloc_kind(sizeof(sess_consense_obj_t),
+        EXC_MEM_KIND_SESSION);
     if (sess_obj == NULL) {
         LOG_DEBUG_ERR("[SESS CB] srv_sess_consensus_proc alloc sess consensus obj failed.");
         return CM_ERROR;

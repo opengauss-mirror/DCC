@@ -26,6 +26,10 @@
 #include "dcf_interface.h"
 #include "util_stat.h"
 #include "executor_utils.h"
+#include "cm_date.h"
+#include "cm_memory.h"
+#include "cm_debug.h"
+#include "cm_thread.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -42,6 +46,128 @@ static uint32 g_node_id = 0;
 static exc_cb_consensus_proc_t  g_cb_consensus_proc_notify = NULL;
 static dcc_cb_status_notify_t g_cb_status_notify = NULL;
 static mem_pool_t *g_exc_mem_pool = NULL;
+static atomic32_t g_exc_msg_queue_depth = 0;
+static atomic32_t g_exc_mem_pool_fatal = 0;
+static uint64 g_exc_mem_pool_high_press_since_ms = 0;
+static thread_t g_exc_mem_profile_thread;
+static atomic_t g_exc_mem_kind_bytes[EXC_MEM_KIND_CEIL];
+
+static const char *exc_mem_kind_name(exc_mem_kind_t kind)
+{
+    static const char *names[EXC_MEM_KIND_CEIL] = {
+        "apply_msg", "watch", "watch_grp", "lease", "lease_exp",
+        "session", "misc", "other"
+    };
+    if (kind >= EXC_MEM_KIND_CEIL) {
+        return "invalid";
+    }
+    return names[kind];
+}
+
+static inline uint64 exc_mem_buddy_block_size(void *p)
+{
+    mem_block_t *mem_block = (mem_block_t *)((char *)p - MEM_BLOCK_SIZE);
+    return mem_block->size;
+}
+
+static inline uint64 exc_srv_pool_used(void)
+{
+    return g_exc_mem_pool != NULL ? g_exc_mem_pool->used_size : 0;
+}
+
+static inline uint64 exc_srv_pool_max(void)
+{
+    return g_exc_mem_pool != NULL ? g_exc_mem_pool->max_size : 0;
+}
+
+static void exc_mem_kind_add(exc_mem_kind_t kind, uint64 bytes)
+{
+    if (kind >= EXC_MEM_KIND_CEIL || bytes == 0) {
+        return;
+    }
+    (void)cm_atomic_add(&g_exc_mem_kind_bytes[kind], (int64)bytes);
+}
+
+static void exc_mem_kind_sub(exc_mem_kind_t kind, uint64 bytes)
+{
+    if (kind >= EXC_MEM_KIND_CEIL || bytes == 0) {
+        return;
+    }
+    int64 after = cm_atomic_add(&g_exc_mem_kind_bytes[kind], -(int64)bytes);
+    if (after < 0) {
+        LOG_RUN_ERR("[EXC MEM] kind %s counter underflow raw=%lld",
+            exc_mem_kind_name(kind), (long long)after);
+    }
+}
+
+static uint64 exc_mem_kind_raw_bytes(exc_mem_kind_t kind)
+{
+    if (kind >= EXC_MEM_KIND_CEIL) {
+        return 0;
+    }
+    int64 raw = cm_atomic_get(&g_exc_mem_kind_bytes[kind]);
+    return (raw > 0) ? (uint64)raw : 0;
+}
+
+static void exc_log_mem_kind_raw_diag(const char *reason, uint64 pool_used, uint32 queue_depth)
+{
+    uint64 raw_sum = 0;
+
+    for (uint32 ki = 0; ki < EXC_MEM_KIND_CEIL; ki++) {
+        raw_sum += exc_mem_kind_raw_bytes((exc_mem_kind_t)ki);
+    }
+    LOG_RUN_ERR("[EXC MEM] %s pool_used=%llu raw_sum=%llu queue_depth=%u apply_msg_raw=%llu",
+        reason, pool_used, raw_sum, queue_depth,
+        exc_mem_kind_raw_bytes(EXC_MEM_KIND_APPLY_MSG));
+}
+
+static void exc_mem_profile_fill_kind_used(uint64 kind_used[EXC_MEM_KIND_CEIL], uint64 used, uint32 depth)
+{
+    uint64 raw[EXC_MEM_KIND_CEIL];
+    uint64 raw_sum = 0;
+    uint32 ki;
+
+    (void)memset_sp(kind_used, sizeof(uint64) * EXC_MEM_KIND_CEIL, 0, sizeof(uint64) * EXC_MEM_KIND_CEIL);
+    if (used == 0) {
+        return;
+    }
+
+    for (ki = 0; ki < EXC_MEM_KIND_CEIL; ki++) {
+        int64 r = cm_atomic_get(&g_exc_mem_kind_bytes[ki]);
+        raw[ki] = (r > 0) ? (uint64)r : 0;
+        raw_sum += raw[ki];
+    }
+
+    if (raw_sum == 0) {
+        if (depth > 0) {
+            kind_used[EXC_MEM_KIND_APPLY_MSG] = used;
+        }
+        return;
+    }
+
+    if (raw_sum > used) {
+        uint64 display_sum = 0;
+        for (ki = 0; ki < EXC_MEM_KIND_CEIL; ki++) {
+            kind_used[ki] = raw[ki] * used / raw_sum;
+            display_sum += kind_used[ki];
+        }
+        if (display_sum < used) {
+            kind_used[EXC_MEM_KIND_APPLY_MSG] += used - display_sum;
+        }
+        return;
+    }
+
+    for (ki = 0; ki < EXC_MEM_KIND_CEIL; ki++) {
+        kind_used[ki] = raw[ki];
+    }
+}
+
+static void exc_mem_kind_stats_reset(void)
+{
+    for (uint32 i = 0; i < EXC_MEM_KIND_CEIL; i++) {
+        (void)cm_atomic_set(&g_exc_mem_kind_bytes[i], 0);
+    }
+}
 
 // build info
 static exc_build_info_t g_build_info = {0};
@@ -446,10 +572,136 @@ static status_t exc_dcf_truncate(void)
     return CM_SUCCESS;
 }
 
+static uint32 exc_get_msg_queue_depth(void)
+{
+    return (uint32)cm_atomic32_get(&g_exc_msg_queue_depth);
+}
+
+static uint32 exc_srv_pool_press_pct(void)
+{
+    uint64 max_sz = exc_srv_pool_max();
+
+    if (max_sz == 0) {
+        return 0;
+    }
+    return (uint32)(exc_srv_pool_used() * 100 / max_sz);
+}
+
+static void exc_mem_pool_fatal_exit(const char *reason)
+{
+    if (!cm_atomic32_cas(&g_exc_mem_pool_fatal, 0, 1)) {
+        cm_exit(1);
+    }
+
+    LOG_RUN_ERR("[EXC MEM FATAL] %s queue_depth=%u pool_used=%llu pool_max=%llu press%%=%u",
+        reason, exc_get_msg_queue_depth(), exc_srv_pool_used(), exc_srv_pool_max(), exc_srv_pool_press_pct());
+    exc_log_mem_kind_raw_diag("mem_pool_full_fatal", exc_srv_pool_used(), exc_get_msg_queue_depth());
+    cm_fync_logfile();
+    LOG_RUN_ERR("[EXC MEM FATAL] process exit now");
+    cm_fync_logfile();
+    cm_exit(1);
+}
+
+static void exc_log_mem_diag(const char *reason, uint64 index)
+{
+    uint64 used = exc_srv_pool_used();
+    uint64 max_sz = exc_srv_pool_max();
+    LOG_RUN_ERR("[EXC MEM] %s index=%llu queue_depth=%u pool_used=%llu pool_max=%llu",
+        reason, index, exc_get_msg_queue_depth(), used, max_sz);
+}
+
+static void exc_print_mem_profile(void)
+{
+    uint32 depth = exc_get_msg_queue_depth();
+    uint64 used = 0;
+    uint64 max_sz = 0;
+    uint32 press_pct = 0;
+
+    max_sz = exc_srv_pool_max();
+    if (max_sz != 0) {
+        used = exc_srv_pool_used();
+        press_pct = (uint32)(used * 100 / max_sz);
+    }
+    LOG_PROFILE("[EXC MEM]:%12s %12s %12s %8s %12s",
+        "queue_depth", "pool_used", "pool_max", "press%", "apply_idx");
+    LOG_PROFILE("[EXC MEM]:%12u %12llu %12llu %8u %12llu",
+        depth, used, max_sz, press_pct, (uint64)cm_atomic_get(&g_node_commit_idx));
+    LOG_PROFILE("[EXC MEM]:%10s %10s %10s %10s %10s %10s %10s %10s %10s",
+        "apply_msg", "watch", "watch_grp", "lease", "lease_exp", "session", "misc", "other", "unattrib");
+    {
+        uint64 kind_used[EXC_MEM_KIND_CEIL];
+        uint64 kind_sum = 0;
+
+        exc_mem_profile_fill_kind_used(kind_used, used, depth);
+        for (uint32 ki = 0; ki < EXC_MEM_KIND_CEIL; ki++) {
+            kind_sum += kind_used[ki];
+        }
+        uint64 unattrib = (used > kind_sum) ? (used - kind_sum) : 0;
+        LOG_PROFILE("[EXC MEM]:%10llu %10llu %10llu %10llu %10llu %10llu %10llu %10llu %10llu",
+            kind_used[EXC_MEM_KIND_APPLY_MSG],
+            kind_used[EXC_MEM_KIND_WATCH],
+            kind_used[EXC_MEM_KIND_WATCH_GROUP],
+            kind_used[EXC_MEM_KIND_LEASE],
+            kind_used[EXC_MEM_KIND_LEASE_EXPIRE],
+            kind_used[EXC_MEM_KIND_SESSION],
+            kind_used[EXC_MEM_KIND_EXEC_MISC],
+            kind_used[EXC_MEM_KIND_OTHER],
+            unattrib);
+    }
+}
+
+static void exc_check_mem_pool_press_fatal(void)
+{
+    uint32 press_pct = exc_srv_pool_press_pct();
+    uint64 now_ms = (uint64)((uint64)g_timer()->now / MICROSECS_PERP_MILLISEC);
+    uint64 elapsed_ms;
+
+    if (press_pct < EXC_MEM_POOL_PRESSURE_FATAL_PCT) {
+        g_exc_mem_pool_high_press_since_ms = 0;
+        return;
+    }
+
+    if (g_exc_mem_pool_high_press_since_ms == 0) {
+        g_exc_mem_pool_high_press_since_ms = now_ms;
+        LOG_RUN_WAR("[EXC MEM] pool press%%=%u >= %u, fatal timer started (sustain %us)",
+            press_pct, EXC_MEM_POOL_PRESSURE_FATAL_PCT, EXC_MEM_POOL_FATAL_SUSTAIN_MS / MILLISECS_PERP_SECOND);
+        return;
+    }
+
+    elapsed_ms = (now_ms >= g_exc_mem_pool_high_press_since_ms) ?
+        (now_ms - g_exc_mem_pool_high_press_since_ms) : 0;
+    if (elapsed_ms < EXC_MEM_POOL_FATAL_SUSTAIN_MS) {
+        return;
+    }
+
+    LOG_RUN_ERR("[EXC MEM] pool press%%=%u >= %u sustained %llums (>=%u), fatal exit",
+        press_pct, EXC_MEM_POOL_PRESSURE_FATAL_PCT, (unsigned long long)elapsed_ms, EXC_MEM_POOL_FATAL_SUSTAIN_MS);
+    exc_mem_pool_fatal_exit("buddy_pool_press_sustained_fatal");
+}
+
+static void exc_mem_profile_entry(thread_t *thread)
+{
+    uint32 rate = 0;
+
+    (void)cm_set_thread_name("exc_mem_profile");
+    while (!thread->closed) {
+        if (rate++ < EXC_MEM_PROFILE_TASK_RATE) {
+            cm_sleep(EXC_MEM_PROFILE_SLEEP_MS);
+            continue;
+        }
+        rate = 0;
+        if (LOG_PROFILE_ON) {
+            exc_print_mem_profile();
+        }
+        exc_check_mem_pool_press_fatal();
+    }
+}
+
 static status_t exc_init_msg_queue(exc_msg_queue_t *msg_queue)
 {
     GS_INIT_SPIN_LOCK(msg_queue->lock);
     biqueue_init(&msg_queue->msg_queue);
+    g_exc_msg_queue_depth = 0;
 
     if (cm_event_init(&msg_queue->event) != CM_SUCCESS) {
         LOG_DEBUG_ERR("[EXC] exc_init_msg_queue init event failed.");
@@ -462,26 +714,29 @@ static msg_entry_t* exc_add_entry(const char *buf, uint32 size, uint64 index, ui
 {
     errno_t ret;
     uint64 total_size = sizeof(msg_entry_t) + size + 1;
-    msg_entry_t *entry = (msg_entry_t *)exc_alloc(total_size);
+    msg_entry_t *entry = (msg_entry_t *)exc_alloc_kind(total_size, EXC_MEM_KIND_APPLY_MSG);
     if (entry == NULL) {
         LOG_DEBUG_ERR("[EXC] exc_add_entry alloc msg entry failed.");
+        exc_log_mem_diag("exc_add_entry_alloc_failed", index);
         return NULL;
     }
     ret = memset_sp(entry, total_size, 0, total_size);
     if (ret != EOK) {
-        exc_free(entry);
+        LOG_DEBUG_ERR("[EXC] exc_add_entry memset failed, index=%llu", index);
+        exc_free_kind(entry, EXC_MEM_KIND_APPLY_MSG);
         return NULL;
     }
 
     entry->write_key = key;
+    entry->pool_mem_kind = EXC_MEM_KIND_APPLY_MSG;
     entry->index     = index;
     entry->ref_count = 1;
     entry->sequence_no = 0;
     entry->buf = (char *)entry + sizeof(msg_entry_t);
     errno_t errcode = memcpy_s(entry->buf, size + 1, buf, size);
     if (errcode != EOK) {
-        exc_free(entry);
-        LOG_DEBUG_ERR("[EXC] exc_add_entry copy buff failed.");
+        LOG_DEBUG_ERR("[EXC] exc_add_entry copy buff failed, index=%llu size=%u", index, size);
+        exc_free_kind(entry, EXC_MEM_KIND_APPLY_MSG);
         return NULL;
     }
     entry->buf[size] = '\0';
@@ -494,6 +749,7 @@ static inline void exc_append_db_task(msg_entry_t *entry)
     cm_spin_lock(&g_exc_msg_queue.lock, NULL);
     biqueue_add_tail(&g_exc_msg_queue.msg_queue, QUEUE_NODE_OF(entry));
     cm_spin_unlock(&g_exc_msg_queue.lock);
+    (void)cm_atomic32_inc(&g_exc_msg_queue_depth);
     cm_event_notify(&g_exc_msg_queue.event);
 }
 
@@ -525,6 +781,7 @@ int exc_cb_consensus_follow_notify(unsigned int stream_id, unsigned long long in
 
     status_t ret = exc_parse_request_info(entry->buf, total_size, entry);
     if (ret != CM_SUCCESS) {
+        LOG_DEBUG_ERR("[EXC] consensus-notify parse failed, index=%llu", index);
         exc_entry_dec_ref(entry);
         return ret;
     }
@@ -1669,18 +1926,21 @@ static status_t exc_dealing_put_attach_lease(const msg_entry_t* entry)
     text_t *entry_key = (text_t*)ENTRY_K(entry);
     bool32 eof = CM_TRUE;
     uint32 size = EXC_LEASE_KEY_PREFIX_LEN + entry_key->len;
-    char *lease_key = (char *)exc_alloc(size);
+    char *lease_key = (char *)exc_alloc_kind(size, EXC_MEM_KIND_EXEC_MISC);
     if (lease_key == NULL) {
         LOG_DEBUG_ERR("exc_alloc leasekey buf failed.");
+        LOG_DEBUG_ERR("[EXC] exc_dealing_put_attach_lease alloc lease_key failed, size=%u", size);
         return CM_ERROR;
     }
     if (memcpy_s(lease_key, size, EXC_LEASE_KEY_PREFIX, EXC_LEASE_KEY_PREFIX_LEN) != EOK) {
-        exc_free(lease_key);
+        LOG_DEBUG_ERR("[EXC] exc_dealing_put_attach_lease memcpy prefix failed");
+        exc_free_kind(lease_key, EXC_MEM_KIND_EXEC_MISC);
         return CM_ERROR;
     }
     if (memcpy_s(lease_key + EXC_LEASE_KEY_PREFIX_LEN, size - EXC_LEASE_KEY_PREFIX_LEN,
         entry_key->str, entry_key->len) != EOK) {
-        exc_free(lease_key);
+        LOG_DEBUG_ERR("[EXC] exc_dealing_put_attach_lease memcpy key failed");
+        exc_free_kind(lease_key, EXC_MEM_KIND_EXEC_MISC);
         return CM_ERROR;
     }
     text_t key = {
@@ -1688,7 +1948,7 @@ static status_t exc_dealing_put_attach_lease(const msg_entry_t* entry)
         .len = EXC_LEASE_KEY_PREFIX_LEN + entry_key->len };
     text_t val = { 0 };
     status_t ret = exc_wr_handle_get(DCC_LEASE_TABLE_ID, &key, &val, &eof);
-    exc_free(lease_key);
+    exc_free_kind(lease_key, EXC_MEM_KIND_EXEC_MISC);
     if (ret == CM_SUCCESS && eof == CM_FALSE) {
         CM_RETURN_IFERR(exc_cb_consensus_lease_detach(entry_key, &val));
     }
@@ -1739,6 +1999,12 @@ static void exc_msg_process(biqueue_t* msg_queue)
         last_index = entry->index;
 
         exc_dealing_single_entry(entry);
+#if EXC_MSG_DEALING_THROTTLE_MS > 0
+        cm_sleep(EXC_MSG_DEALING_THROTTLE_MS);
+#endif
+        if (cm_atomic32_get(&g_exc_msg_queue_depth) > 0) {
+            (void)cm_atomic32_dec(&g_exc_msg_queue_depth);
+        }
 
         if (++count == EXC_MSG_BATCH_COMMIT) {
             exc_wr_handle_commit();
@@ -1783,11 +2049,16 @@ static void exc_msg_dealing_entry(thread_t *thread)
 static status_t exc_init_msg_dealing_thread(void)
 {
     CM_RETURN_IFERR(cm_create_thread(exc_msg_dealing_entry, 0, NULL, &g_exc_msg_queue.thread));
+    if (cm_create_thread(exc_mem_profile_entry, 0, NULL, &g_exc_mem_profile_thread) != CM_SUCCESS) {
+        cm_close_thread(&g_exc_msg_queue.thread);
+        return CM_ERROR;
+    }
     return CM_SUCCESS;
 }
 
 static void exc_uninit_msg_dealing_thread(void)
 {
+    cm_close_thread(&g_exc_mem_profile_thread);
     cm_close_thread(&g_exc_msg_queue.thread);
 }
 
@@ -1811,6 +2082,7 @@ static status_t exc_init_srv_mem_pool(void)
         LOG_RUN_ERR("[EXC]Init buddy pool failed.");
         return CM_ERROR;
     }
+    exc_mem_kind_stats_reset();
     return CM_SUCCESS;
 }
 
@@ -1820,6 +2092,7 @@ static void exc_uninit_srv_mem_pool(void)
         return;
     }
     buddy_pool_deinit(g_exc_mem_pool);
+    exc_mem_kind_stats_reset();
     CM_FREE_PTR(g_exc_mem_pool);
 }
 
@@ -1936,16 +2209,40 @@ void exc_free_handle(void* handle)
     db_free(handle);
 }
 
+void *exc_alloc_kind(uint64 size, exc_mem_kind_t kind)
+{
+    void *p = galloc(size, g_exc_mem_pool);
+    if (p != NULL) {
+        uint64 blk = exc_mem_buddy_block_size(p);
+        if (blk == 0) {
+            blk = cm_get_next_2power(size + MEM_BLOCK_SIZE);
+        }
+        exc_mem_kind_add(kind, blk);
+    } else if (kind == EXC_MEM_KIND_APPLY_MSG) {
+        LOG_RUN_ERR("[EXC MEM] apply_msg alloc failed req=%llu pool_used=%llu pool_max=%llu queue_depth=%u",
+            size, exc_srv_pool_used(), exc_srv_pool_max(), exc_get_msg_queue_depth());
+    }
+    return p;
+}
+
+void exc_free_kind(void *p, exc_mem_kind_t kind)
+{
+    if (p == NULL) {
+        return;
+    }
+    uint64 blk = exc_mem_buddy_block_size(p);
+    exc_mem_kind_sub(kind, blk);
+    gfree(p);
+}
+
 void *exc_alloc(uint64 size)
 {
-    return galloc(size, g_exc_mem_pool);
+    return exc_alloc_kind(size, EXC_MEM_KIND_OTHER);
 }
 
 void exc_free(void *p)
 {
-    if (p != NULL) {
-        gfree(p);
-    }
+    exc_free_kind(p, EXC_MEM_KIND_OTHER);
 }
 
 status_t exc_read_handle4table(void *handle, const char *table_name)

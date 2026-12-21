@@ -117,7 +117,7 @@ static void item_dec_ref(watch_item_t *item)
     cm_spin_lock(&bucket->lock, NULL);
     HASH_LIST_REMOVE(bucket, item);
     cm_spin_unlock(&bucket->lock);
-    exc_free(item);
+    exc_free_kind(item, EXC_MEM_KIND_WATCH);
 }
 
 static inline watch_obj_t* find_watch_obj_unsafe(watch_item_t *item, uint32 sid)
@@ -141,7 +141,7 @@ static status_t watch_item_add_obj(watch_item_t *item, uint32 sid, dcc_watch_pro
         return CM_SUCCESS;
     }
 
-    watch_obj_t *obj = (watch_obj_t*)exc_alloc(sizeof(watch_obj_t));
+    watch_obj_t *obj = (watch_obj_t*)exc_alloc_kind(sizeof(watch_obj_t), EXC_MEM_KIND_WATCH);
     if (obj == NULL) {
         cm_spin_unlock(&item->lock);
         CM_THROW_ERROR(ERR_MALLOC_MEM, "it allocs memory for watch object.");
@@ -170,12 +170,12 @@ static inline void watch_item_del_obj(watch_item_t *item, uint32 sid)
     HASH_LIST_REMOVE(item, obj);
     item->valid = (item->first != NULL);
     cm_spin_unlock(&item->lock);
-    exc_free(obj);
+    exc_free_kind(obj, EXC_MEM_KIND_WATCH);
 }
 
 static watch_item_t* alloc_watch_item(watch_bucket_t *bucket, const text_t *key)
 {
-    watch_item_t *item = (watch_item_t*)exc_alloc(sizeof(watch_item_t) + key->len + 1);
+    watch_item_t *item = (watch_item_t*)exc_alloc_kind(sizeof(watch_item_t) + key->len + 1, EXC_MEM_KIND_WATCH);
     if (item == NULL) {
         CM_THROW_ERROR(ERR_MALLOC_MEM, "it allocs memory for watch item.");
         LOG_DEBUG_ERR("[EXC] add watch obj malloc item failed");
@@ -184,7 +184,7 @@ static watch_item_t* alloc_watch_item(watch_bucket_t *bucket, const text_t *key)
     item->key = (char*)item + sizeof(watch_item_t);
     errno_t errcode = strncpy_s(item->key, key->len + 1, key->str, key->len);
     if (errcode != EOK) {
-        exc_free(item);
+        exc_free_kind(item, EXC_MEM_KIND_WATCH);
         LOG_DEBUG_ERR("[EXC] add watch obj copy key failed");
         return NULL;
     }
@@ -224,7 +224,7 @@ status_t exc_add_watch(const text_t *key, uint32 sid, dcc_watch_proc_t proc, tex
 
     if (watch_item_add_obj(item, sid, proc, &existed) != CM_SUCCESS) {
         cm_spin_unlock(&bucket->lock);
-        exc_free(item);
+        exc_free_kind(item, EXC_MEM_KIND_WATCH);
         return CM_ERROR;
     }
 

@@ -43,6 +43,7 @@ typedef struct st_lease_expire_pque {
 } lease_expire_pque_t;
 
 status_t exc_pque_init(lease_expire_pque_t *pque, uint32 maxnum);
+void exc_pque_reset(lease_expire_pque_t *pque);
 void exc_pque_deinit(lease_expire_pque_t *pque);
 status_t exc_pque_insert(lease_expire_pque_t *pque, lease_expire_ele_t *ele);
 status_t exc_pque_delete(lease_expire_pque_t *pque, uint32 idx);
