@@ -47,6 +47,18 @@ typedef struct st_exc_consense_obj {
     uint32 sequence;
 } exc_consense_obj_t;
 
+typedef enum en_exc_mem_kind {
+    EXC_MEM_KIND_APPLY_MSG = 0,
+    EXC_MEM_KIND_WATCH,
+    EXC_MEM_KIND_WATCH_GROUP,
+    EXC_MEM_KIND_LEASE,
+    EXC_MEM_KIND_LEASE_EXPIRE,
+    EXC_MEM_KIND_SESSION,
+    EXC_MEM_KIND_EXEC_MISC,
+    EXC_MEM_KIND_OTHER,
+    EXC_MEM_KIND_CEIL
+} exc_mem_kind_t;
+
 typedef struct st_msg_entry {
     kvp_t       kvp;
     uint32      cmd;
@@ -73,6 +85,7 @@ typedef struct st_msg_entry {
     uint64      write_key;
     uint32      sequence_no;
     atomic32_t  ref_count;
+    uint8       pool_mem_kind;
     struct st_msg_entry *prev;
     struct st_msg_entry *next;
 } msg_entry_t;
@@ -173,7 +186,9 @@ typedef struct st_exc_build_msg_t {
     exc_build_msg_head_t head;
     char body[BUILD_PKT_MAX_BODY_SIZE];
 } exc_build_msg_t;
- 
+
+void exc_free_kind(void *p, exc_mem_kind_t kind);
+
 static inline void exc_entry_inc_ref(msg_entry_t *entry)
 {
     (void)cm_atomic32_inc(&entry->ref_count);
@@ -184,7 +199,7 @@ static inline void exc_entry_dec_ref(msg_entry_t *entry)
     int32 ref_count = cm_atomic32_dec(&entry->ref_count);
     CM_ASSERT(ref_count >= 0);
     if (ref_count == 0) {
-        gfree(entry);
+        exc_free_kind(entry, (exc_mem_kind_t)entry->pool_mem_kind);
     }
 }
 
@@ -202,6 +217,10 @@ void exc_deinit(void);
 status_t exc_alloc_handle(void** handle);
 
 void exc_free_handle(void* handle);
+
+void *exc_alloc_kind(uint64 size, exc_mem_kind_t kind);
+
+void exc_free_kind(void *p, exc_mem_kind_t kind);
 
 void *exc_alloc(uint64 size);
 

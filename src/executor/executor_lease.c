@@ -79,8 +79,8 @@ static inline uint64 exc_lease_expire_time(const date_t renew_time, const uint32
 
 static status_t alloc_lease_expire_ele(lease_item_t *item, const text_t *lease_name)
 {
-    lease_expire_ele_t *expire_ele = (lease_expire_ele_t *)exc_alloc(sizeof(lease_expire_ele_t) +
-        lease_name->len + 1);
+    lease_expire_ele_t *expire_ele = (lease_expire_ele_t *)exc_alloc_kind(sizeof(lease_expire_ele_t) +
+        lease_name->len + 1, EXC_MEM_KIND_LEASE);
     if (expire_ele == NULL) {
         LOG_DEBUG_ERR("[EXC LEASE] alloc lease expire_ele failed");
         return CM_ERROR;
@@ -89,7 +89,7 @@ static status_t alloc_lease_expire_ele(lease_item_t *item, const text_t *lease_n
     expire_ele->expire_time = exc_lease_expire_time(item->renew_time, item->ttl);
     expire_ele->name = (char*)expire_ele + sizeof(lease_expire_ele_t);
     if (memcpy_s(expire_ele->name, lease_name->len + 1, lease_name->str, lease_name->len) != EOK) {
-        exc_free(expire_ele);
+        exc_free_kind(expire_ele, EXC_MEM_KIND_LEASE);
         LOG_DEBUG_ERR("[EXC LEASE] copy expire ele name failed, when alloc lease item");
         return CM_ERROR;
     }
@@ -106,14 +106,14 @@ static lease_item_t* alloc_lease_item(lease_bucket_t *bucket, const text_t *leas
     // alloc lease item self
     uint32 key_pool_size = OFFSET_OF(lease_key_pool_t, buckets) + EXC_LEASE_BUCKET_NUM * sizeof(key_bucket_t);
     uint32 size = sizeof(lease_item_t) + key_pool_size + lease_name->len + 1;
-    lease_item_t *item = (lease_item_t *)exc_alloc(size);
+    lease_item_t *item = (lease_item_t *)exc_alloc_kind(size, EXC_MEM_KIND_LEASE);
     if (item == NULL) {
         LOG_DEBUG_ERR("[EXC LEASE] alloc lease item failed");
         return NULL;
     }
     errno_t errcode = memset_s(item, size, 0, size);
     if (errcode != EOK) {
-        exc_free(item);
+        exc_free_kind(item, EXC_MEM_KIND_LEASE);
         return NULL;
     }
     // init lease key pool
@@ -123,7 +123,7 @@ static lease_item_t* alloc_lease_item(lease_bucket_t *bucket, const text_t *leas
     item->name = (char*)item + sizeof(lease_item_t) + key_pool_size;
     errcode = memcpy_s(item->name, lease_name->len + 1, lease_name->str, lease_name->len);
     if (errcode != EOK) {
-        exc_free(item);
+        exc_free_kind(item, EXC_MEM_KIND_LEASE);
         LOG_DEBUG_ERR("[EXC LEASE] copy lease name fialed when alloc lease item");
         return NULL;
     }
@@ -135,7 +135,7 @@ static lease_item_t* alloc_lease_item(lease_bucket_t *bucket, const text_t *leas
     // alloc expire ele
     if (exc_is_leader()) {
         if (alloc_lease_expire_ele(item, lease_name) != CM_SUCCESS) {
-            exc_free(item);
+            exc_free_kind(item, EXC_MEM_KIND_LEASE);
             return NULL;
         }
     }
@@ -157,7 +157,7 @@ static inline key_item_t* find_lease_key_unsafe(key_bucket_t *bucket, const text
 
 static key_item_t* alloc_lease_key_item(key_bucket_t *bucket, const text_t *key)
 {
-    key_item_t *item = (key_item_t*)exc_alloc(sizeof(key_item_t) + key->len + 1);
+    key_item_t *item = (key_item_t*)exc_alloc_kind(sizeof(key_item_t) + key->len + 1, EXC_MEM_KIND_LEASE);
     if (item == NULL) {
         LOG_DEBUG_ERR("[EXC LEASE] alloc lease key item failed");
         return NULL;
@@ -165,7 +165,7 @@ static key_item_t* alloc_lease_key_item(key_bucket_t *bucket, const text_t *key)
     item->key = (char*)item + sizeof(key_item_t);
     errno_t errcode = memcpy_s(item->key, key->len + 1, key->str, key->len);
     if (errcode != EOK) {
-        exc_free(item);
+        exc_free_kind(item, EXC_MEM_KIND_LEASE);
         LOG_DEBUG_ERR("[EXC LEASE] copy lease key failed when alloc lease key item");
         return NULL;
     }
@@ -209,41 +209,44 @@ static void exc_dealing_leasekey_del(text_t *key)
 {
     errno_t ret;
     uint64 total_size = sizeof(msg_entry_t);
-    msg_entry_t *entry = (msg_entry_t *)exc_alloc(total_size);
+    msg_entry_t *entry = (msg_entry_t *)exc_alloc_kind(total_size, EXC_MEM_KIND_LEASE);
     if (entry == NULL) {
         LOG_DEBUG_ERR("[EXC LEASE] alloc msg entry failed.");
         return;
     }
     ret = memset_s(entry, total_size, 0, total_size);
     if (ret != EOK) {
-        exc_free(entry);
+        LOG_DEBUG_ERR("[EXC LEASE] exc_dealing_leasekey_del memset failed, key_len=%u", key->len);
+        exc_free_kind(entry, EXC_MEM_KIND_LEASE);
         return;
     }
+    entry->pool_mem_kind = EXC_MEM_KIND_LEASE;
     entry->cmd = DCC_CMD_DELETE;
     entry->kvp.key.len = key->len;
     entry->kvp.key.value = key->str;
     entry->all_op.del_op.is_prefix = CM_FALSE;
     exc_entry_inc_ref(entry);
     exc_dealing_del(entry);
+    exc_entry_dec_ref(entry);
 }
 
 static status_t exc_write_leasekey_to_db(text_t *key, const text_t *lease_name, bool32 is_lease_destroy,
     bool32 is_commit)
 {
     uint32 size = EXC_LEASE_KEY_PREFIX_LEN + key->len;
-    char *db_key = exc_alloc(size);
+    char *db_key = exc_alloc_kind(size, EXC_MEM_KIND_LEASE);
     if (db_key == NULL) {
         LOG_DEBUG_ERR("[EXC LEASE] exc_alloc leasekey buf failed.");
         return CM_ERROR;
     }
     if (memcpy_s(db_key, size, EXC_LEASE_KEY_PREFIX, EXC_LEASE_KEY_PREFIX_LEN) != EOK) {
         LOG_DEBUG_ERR("[EXC LEASE] db_key memcpy failed when exc write leasekey to db");
-        exc_free(db_key);
+        exc_free_kind(db_key, EXC_MEM_KIND_LEASE);
         return CM_ERROR;
     }
     if (memcpy_s(db_key + EXC_LEASE_KEY_PREFIX_LEN, size - EXC_LEASE_KEY_PREFIX_LEN, key->str, key->len) != EOK) {
         LOG_DEBUG_ERR("[EXC LEASE] db_key memcpy failed when exc write leasekey to db");
-        exc_free(db_key);
+        exc_free_kind(db_key, EXC_MEM_KIND_LEASE);
         return CM_ERROR;
     }
     text_t writekey = {
@@ -262,7 +265,7 @@ static status_t exc_write_leasekey_to_db(text_t *key, const text_t *lease_name, 
         exc_wr_handle_commit();
     }
 
-    exc_free(db_key);
+    exc_free_kind(db_key, EXC_MEM_KIND_LEASE);
     return CM_SUCCESS;
 }
 
@@ -288,7 +291,7 @@ static status_t exc_lease_del_keys_in_db(lease_item_t *item)
             // rm leasekey from key_pool of leaseitem
             key_item_tmp = key_item->next;
             HASH_LIST_REMOVE(key_bucket, key_item);
-            exc_free(key_item);
+            exc_free_kind(key_item, EXC_MEM_KIND_LEASE);
             key_item = key_item_tmp;
         }
     }
@@ -309,7 +312,7 @@ static status_t lease_item_del_key(lease_item_t *item, const text_t *key)
     }
     HASH_LIST_REMOVE(bucket, key_item);
     cm_spin_unlock(&bucket->lock);
-    exc_free(key_item);
+    exc_free_kind(key_item, EXC_MEM_KIND_LEASE);
     return CM_SUCCESS;
 }
 
@@ -333,7 +336,7 @@ status_t exc_cb_consensus_lease_create(const text_t *leasename, uint32 ttl)
     // write lease to db
     if (exc_write_lease_to_db(leasename, item, CM_FALSE) != CM_SUCCESS) {
         LOG_DEBUG_ERR("[EXC LEASE] exc_write_lease_to_db failed when consensus lease create");
-        exc_free(item);
+        exc_free_kind(item, EXC_MEM_KIND_LEASE);
         return CM_ERROR;
     }
 
@@ -344,7 +347,7 @@ status_t exc_cb_consensus_lease_create(const text_t *leasename, uint32 ttl)
         cm_spin_unlock(&g_lease_mgr->lock);
         if (ret != CM_SUCCESS) {
             LOG_DEBUG_ERR("[EXC LEASE] pque insert expire item failed, name:%s", item->name);
-            exc_free(item);
+            exc_free_kind(item, EXC_MEM_KIND_LEASE);
             return CM_ERROR;
         }
     }
@@ -448,7 +451,7 @@ status_t exc_cb_consensus_lease_destroy(const text_t *leasename)
         }
     }
     if (item->expire_ele != NULL) {
-        exc_free(item->expire_ele);
+        exc_free_kind(item->expire_ele, EXC_MEM_KIND_LEASE);
         item->expire_ele = NULL;
     }
 
@@ -456,7 +459,7 @@ status_t exc_cb_consensus_lease_destroy(const text_t *leasename)
     cm_spin_lock(&bucket->lock, NULL);
     HASH_LIST_REMOVE(bucket, item);
     cm_spin_unlock(&bucket->lock);
-    exc_free(item);
+    exc_free_kind(item, EXC_MEM_KIND_LEASE);
 
     return CM_SUCCESS;
 }
@@ -488,7 +491,7 @@ status_t exc_cb_consensus_lease_attach(text_t *key, const text_t *leasename)
     // persist leasekey to db
     if (exc_write_leasekey_to_db(key, leasename, CM_FALSE, CM_TRUE) != CM_SUCCESS) {
         LOG_DEBUG_ERR("[EXC LEASE] exc_cb_consensus_lease_attach write leasekey to db failed.");
-        exc_free(key_item);
+        exc_free_kind(key_item, EXC_MEM_KIND_LEASE);
         return CM_ERROR;
     }
     cm_spin_lock(&bucket->lock, NULL);
@@ -677,24 +680,24 @@ static status_t exc_lease_sync_proposal(const lease_item_t *item)
     uint32 offset = 0;
     uint32 size = (uint32)(2 * sizeof(uint32) + strlen(item->name) + sizeof(uint64));
     size = CM_ALIGN4(size);
-    char *buff = exc_alloc(size);
+    char *buff = exc_alloc_kind(size, EXC_MEM_KIND_LEASE);
     text_t leaseid = {
         .len = strlen(item->name), .str = item->name };
     uint32 cmd = DCC_CMD_LEASE_SYNC;
     exc_put_uint32(buff, cmd, &offset);
     if (exc_put_text(buff, size, &leaseid, &offset) != CM_SUCCESS) {
         LOG_DEBUG_ERR("[EXC LEASE] exc put text for lease_sync failed");
-        exc_free(buff);
+        exc_free_kind(buff, EXC_MEM_KIND_LEASE);
         return CM_ERROR;
     }
     exc_put_uint64(buff, (uint64)item->renew_time, &offset);
     uint64 index;
     if (dcf_universal_write(EXC_STREAM_ID_DEFAULT, buff, size, 0, &index) != CM_SUCCESS) {
         LOG_DEBUG_ERR("[EXC LEASE] dcf_universal_write for lease_sync failed");
-        exc_free(buff);
+        exc_free_kind(buff, EXC_MEM_KIND_LEASE);
         return CM_ERROR;
     }
-    exc_free(buff);
+    exc_free_kind(buff, EXC_MEM_KIND_LEASE);
     return CM_SUCCESS;
 }
 
@@ -731,7 +734,9 @@ status_t exc_lease_promote(void)
 
 void exc_lease_demote(void)
 {
-    exc_pque_deinit(&g_lease_mgr->pque);
+    cm_spin_lock(&g_lease_mgr->lock, NULL);
+    exc_pque_reset(&g_lease_mgr->pque);
+    cm_spin_unlock(&g_lease_mgr->lock);
 }
 
 static status_t exc_proposal(void *handle, const text_t *buf, unsigned long long write_key, unsigned long long *index)

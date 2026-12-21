@@ -49,23 +49,37 @@ status_t exc_pque_init(lease_expire_pque_t *pque, uint32 maxnum)
 {
     CM_CHECK_NULL_PTR(pque);
     uint32 size = (maxnum + 1) * (uint32)sizeof(lease_expire_ele_t *);
-    pque->eles = (lease_expire_ele_t **)exc_alloc(size);
+    pque->eles = (lease_expire_ele_t **)exc_alloc_kind(size, EXC_MEM_KIND_LEASE_EXPIRE);
     MEMS_RETURN_IFERR(memset_s(pque->eles, size, 0, size));
     pque->size = 0;
     pque->capacity = maxnum;
     return CM_SUCCESS;
 }
 
-void exc_pque_deinit(lease_expire_pque_t *pque)
+void exc_pque_reset(lease_expire_pque_t *pque)
 {
-    if (pque == NULL) {
+    if (pque == NULL || pque->eles == NULL) {
         return;
     }
+    /* expire_ele memory is owned by lease_item; only drop queue references */
     for (uint32 i = EXC_PQUE_MIN_ELE_IDX; i <= pque->size; i++) {
-        exc_free(pque->eles[i]);
+        if (pque->eles[i] != NULL) {
+            pque->eles[i]->idx = 0;
+            pque->eles[i] = NULL;
+        }
     }
-    exc_free(pque->eles);
-    return;
+    pque->size = 0;
+}
+
+void exc_pque_deinit(lease_expire_pque_t *pque)
+{
+    if (pque == NULL || pque->eles == NULL) {
+        return;
+    }
+    exc_pque_reset(pque);
+    exc_free_kind(pque->eles, EXC_MEM_KIND_LEASE_EXPIRE);
+    pque->eles = NULL;
+    pque->capacity = 0;
 }
 
 static inline bool32 exc_pque_is_full(const lease_expire_pque_t *pque)
@@ -251,22 +265,22 @@ void exc_proc_lease_expire(lease_expire_pque_t *pque, spinlock_t *lock)
         uint32 offset = 0;
         uint32 size = (uint32)(2 * sizeof(uint32) + strlen(min->name));
         size = CM_ALIGN4(size);
-        char *buff = (char *)exc_alloc(size);
+        char *buff = (char *)exc_alloc_kind(size, EXC_MEM_KIND_LEASE_EXPIRE);
         text_t leaseid = {
             .str = min->name, .len = strlen(min->name) };
         uint32 cmd = DCC_CMD_LEASE_EXPIRE;
         exc_put_uint32(buff, cmd, &offset);
         if (exc_put_text(buff, size, &leaseid, &offset) != CM_SUCCESS) {
-            exc_free(buff);
+            exc_free_kind(buff, EXC_MEM_KIND_LEASE_EXPIRE);
             return;
         }
         uint64 index;
         if (dcf_universal_write(EXC_STREAM_ID_DEFAULT, buff, size, 0, &index) != CM_SUCCESS) {
-            exc_free(buff);
+            exc_free_kind(buff, EXC_MEM_KIND_LEASE_EXPIRE);
             return;
         }
         LOG_DEBUG_INF("[EXC LEASE] ele expire proposed, ele's name:%s", min->name);
-        exc_free(buff);
+        exc_free_kind(buff, EXC_MEM_KIND_LEASE_EXPIRE);
         cm_spin_lock(lock, NULL);
         status_t ret = exc_pque_delete_min(pque, &min);
         cm_spin_unlock(lock);

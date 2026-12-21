@@ -71,6 +71,12 @@ extern "C" {
 #define EXC_MSG_BATCH_COMMIT       1000
 #define EXC_WAIT_DB_COMMIT_TIMEOUT (3000) // ms
 
+#define EXC_MSG_DEALING_THROTTLE_MS      0
+#define EXC_MEM_POOL_PRESSURE_FATAL_PCT  95
+#define EXC_MEM_POOL_FATAL_SUSTAIN_MS      (120U * MILLISECS_PERP_SECOND)
+#define EXC_MEM_PROFILE_SLEEP_MS         500
+#define EXC_MEM_PROFILE_TASK_RATE        20
+
 typedef struct st_exc_msg_queue {
     spinlock_t   lock;
     biqueue_t    msg_queue;

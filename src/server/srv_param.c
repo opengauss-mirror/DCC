@@ -227,7 +227,7 @@ static param_item_t g_parameters[] = {
 #ifdef DCC_LITE
         {.uint64_val = SIZE_M(32)},
 #else
-        {.uint64_val = SIZE_G(2)},
+        {.uint64_val = SIZE_M(2048)},
 #endif
         verify_param_uint64,
         NULL,

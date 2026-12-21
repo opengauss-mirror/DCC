@@ -69,8 +69,9 @@ static status_t watch_send_msg_node(watch_msg_queue_t *watch_que, watch_msg_node
 
 static watch_msg_node_t* srv_alloc_watch_node(dcc_event_t *watch_event)
 {
-    watch_msg_node_t *watch_node = (watch_msg_node_t *)exc_alloc(sizeof(watch_msg_node_t));
+    watch_msg_node_t *watch_node = (watch_msg_node_t *)exc_alloc_kind(sizeof(watch_msg_node_t), EXC_MEM_KIND_WATCH);
     if (watch_node == NULL) {
+        LOG_DEBUG_ERR("[SRV] srv_alloc_watch_node alloc failed, sid=%u", watch_event->sid);
         return NULL;
     }
     watch_node->sid = watch_event->sid;
@@ -85,7 +86,7 @@ static watch_msg_node_t* srv_alloc_watch_node(dcc_event_t *watch_event)
 static inline void srv_free_watch_node(watch_msg_node_t *watch_node)
 {
     exc_entry_dec_ref(watch_node->entry);
-    exc_free(watch_node);
+    exc_free_kind(watch_node, EXC_MEM_KIND_WATCH);
 }
 
 void watch_send_msg(void)
