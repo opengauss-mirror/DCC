@@ -81,7 +81,13 @@ if [ ! "$build_tool"x == "make"x ] && [ ! "$build_tool"x == "cmake"x ]; then
     echo "ERROR: build_tool param is error"
     exit 1
 fi
-export CFLAGS="-std=gnu99"
+# gcc 14 compatibility: implicit-function-declaration / implicit-int / int-conversion /
+# incompatible-pointer-types / return-mismatch became errors by default in gcc 14
+# (plain warnings on gcc 10); downgrade them back to warnings to keep legacy code
+# building. __FILE_NAME__ is a builtin macro since gcc13 and is overridden on the
+# command line. gcc silently ignores unknown -Wno-* options, so older toolchains are
+# unaffected. The flags reach compile lines via CMAKE_C_FLAGS (init from env CFLAGS).
+export CFLAGS="-std=gnu99 -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=int-conversion -Wno-error=incompatible-pointer-types -Wno-error=return-mismatch -Wno-builtin-macro-redefined"
 
 LOCAL_PATH=${0}
 
